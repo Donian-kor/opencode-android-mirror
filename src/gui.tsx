@@ -671,6 +671,10 @@ export default Plugin.define({
       }
 
       const size = () => dims()
+      const deviceLabel = () => {
+        const name = deviceName()
+        return name ? `${ctx.t("panel.title")} · ${name}` : ctx.t("panel.title")
+      }
 
       const inputStyle = {
         width: "100%",
@@ -690,7 +694,7 @@ export default Plugin.define({
           }}
         >
           <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
-            <strong>{ctx.t("panel.title")}</strong>
+            <strong>{deviceLabel()}</strong>
             <span style={{ opacity: "0.7" }}>{status()}</span>
           </div>
           <Show when={serial()}>
