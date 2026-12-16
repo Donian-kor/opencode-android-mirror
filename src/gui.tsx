@@ -198,8 +198,12 @@ export default Plugin.define({
       let expectedSeq = 0
       let streamGeneration = 0
       let restartInFlight = false
-      let lastStreamAttemptAt = 0
       let lastStreamError = ""
+      let lastFedSeq = -1
+      // 영상 실패가 반복되면 자동 재시도 간격을 늘려 영상/사진 왕복을 막는다.
+      let autoRetryCount = 0
+      let nextAutoRetryAt = 0
+      let videoUnsupported = false
 
       const call = () => ctx.client.rpc(AndroidPanel)
       const serialArg = () => {
@@ -283,6 +287,8 @@ export default Plugin.define({
       const fallbackToPoll = (message?: string) => {
         if (disposed) return
         if (message) lastStreamError = message.slice(0, 140)
+        autoRetryCount++
+        nextAutoRetryAt = Date.now() + Math.min(15_000 * 2 ** (autoRetryCount - 1), 120_000)
         setStreaming(false)
         closeDecoder()
         if (message) setStatus(message)
@@ -354,31 +360,11 @@ export default Plugin.define({
       const isAnnexB = (bytes: Uint8Array) =>
         bytes.length > 3 && bytes[0] === 0 && bytes[1] === 0 && (bytes[2] === 0 || bytes[2] === 1)
 
-      /** AVCC(Annex B 아님) 바이트를 그대로 디코더에 넣는다. 서버가 변환해 온 경우. */
-      const feedChunk = (frame: StreamFrameEvent) => {
-        const EncodedVideoChunkCtor = (
-          globalThis as unknown as { EncodedVideoChunk?: new (init: Record<string, unknown>) => unknown }
-        ).EncodedVideoChunk
-        if (!decoder || !EncodedVideoChunkCtor) {
-          fallbackToPoll("영상 디코딩 기능을 찾을 수 없습니다 — 사진 모드로 전환했습니다.")
-          return
-        }
-        try {
-          decoder.decode(
-            new EncodedVideoChunkCtor({
-              type: frame.key ? "key" : "delta",
-              timestamp: frameTimestamp,
-              data: base64ToBytes(frame.dataBase64),
-            }),
-          )
-          frameTimestamp += 16_667
-        } catch (error) {
-          fallbackToPoll(`영상 디코딩 오류: ${errorMessage(error)} — 사진 모드로 전환했습니다.`)
-        }
-      }
-
       const feedFrame = (frame: StreamFrameEvent) => {
         if (disposed) return
+        // 같은 프레임을 두 번 먹이면 참조가 깨져 화면이 망가지므로 순번으로 거른다.
+        if (frame.seq <= lastFedSeq) return
+        lastFedSeq = frame.seq
         lastFrameAt = Date.now()
         setStreaming(true)
         setSerial(frame.serial)
@@ -416,18 +402,26 @@ export default Plugin.define({
         }
       }
 
+      /** 사용자가 직접 요청할 때는 백오프를 무시하고 즉시 영상을 다시 시도한다. */
+      const retryStreamNow = () => {
+        autoRetryCount = 0
+        nextAutoRetryAt = 0
+        void startStream()
+      }
+
       const startStream = async () => {
         if (disposed) return
-        lastStreamAttemptAt = Date.now()
         const hasDecoder = Boolean((globalThis as unknown as { VideoDecoder?: unknown }).VideoDecoder)
         const hasChunk = Boolean((globalThis as unknown as { EncodedVideoChunk?: unknown }).EncodedVideoChunk)
         if (!hasDecoder || !hasChunk) {
+          videoUnsupported = true
           fallbackToPoll("이 환경은 실시간 영상 디코딩을 지원하지 않습니다 — 사진 모드로 전환했습니다.")
           return
         }
         setStreaming(true)
         streamStartedAt = Date.now()
         lastFrameAt = 0
+        lastFedSeq = -1
         frameTimestamp = 0
         closeDecoder()
         setStatus("실시간 영상 연결 중…")
@@ -445,6 +439,9 @@ export default Plugin.define({
             return
           }
           lastStreamError = ""
+          videoUnsupported = false
+          autoRetryCount = 0
+          nextAutoRetryAt = 0
           currentStreamId = result.streamId
           expectedSeq = 0
           streamGeneration++
@@ -522,13 +519,16 @@ export default Plugin.define({
           }
           if (!result.hasFrame) continue
           const batch = result.frames && result.frames.length > 1 ? result.frames : [result]
+          let expected = seq
           for (const frame of batch) {
+            // 순번이 연속일 때만 먹인다. 건너뛰면 다음 RPC에서 gap으로 감지해 재연결한다.
+            if (frame.seq !== expected) break
             if (frame.configBase64) configureDecoder(base64ToBytes(frame.configBase64), frame.width, frame.height)
             feedFrame(frame)
-            if (frame.seq !== seq) break
-            expectedSeq = frame.seq + 1
+            expected = frame.seq + 1
+            expectedSeq = expected
           }
-          if (result.hasFrame) lastFrameAt = Date.now()
+          lastFrameAt = Date.now()
         }
       }
 
@@ -537,7 +537,7 @@ export default Plugin.define({
           if (!streaming()) {
             const startedAt = Date.now()
             await refresh(false)
-            if (!disposed && !streaming() && Date.now() - lastStreamAttemptAt > 15_000) {
+            if (!disposed && !streaming() && !videoUnsupported && Date.now() >= nextAutoRetryAt) {
               void startStream()
             }
             const elapsed = Date.now() - startedAt
@@ -717,7 +717,10 @@ export default Plugin.define({
                   setSrc("")
                   closeDecoder()
                   if (streaming()) void restartStream()
-                  else void refresh(true)
+                  else {
+                    retryStreamNow()
+                    void refresh(true)
+                  }
                 }}
               >
                 <option value="">자동 선택</option>
@@ -765,7 +768,7 @@ export default Plugin.define({
               onClick={() => {
                 if (streaming()) void restartStream()
                 else {
-                  void startStream()
+                  retryStreamNow()
                   void refresh(true)
                 }
               }}
