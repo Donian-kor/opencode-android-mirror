@@ -43,6 +43,18 @@ interface StreamFrameEvent {
   serial: string
 }
 
+interface StreamStartResult extends OkResult {
+  streamId: number
+}
+
+interface StreamFrameResult extends StreamFrameEvent, OkResult {
+  streamId: number
+  seq: number
+  hasFrame: boolean
+  ended: boolean
+  gap: boolean
+}
+
 function base64ToBytes(base64: string): Uint8Array {
   const binary = atob(base64)
   const bytes = new Uint8Array(binary.length)
@@ -175,7 +187,10 @@ export default Plugin.define({
       let lastFrameAt = 0
       let streamStartedAt = 0
       let deviceDims: { w: number; h: number } | null = null
-      const unsubscribes: (() => void)[] = []
+      let currentStreamId = 0
+      let expectedSeq = 0
+      let streamGeneration = 0
+      let restartInFlight = false
 
       const call = () => ctx.client.rpc(AndroidPanel)
       const serialArg = () => {
@@ -255,6 +270,9 @@ export default Plugin.define({
         setStreaming(false)
         closeDecoder()
         if (message) setStatus(message)
+        void call()
+          .streamStop({})
+          .catch(() => {})
         void refresh(true)
       }
 
@@ -328,7 +346,7 @@ export default Plugin.define({
         }
         if (frame.configBase64) configureDecoder(base64ToBytes(frame.configBase64), frame.width, frame.height)
         if (!decoder) return
-        if (decoder.decodeQueueSize > 60) {
+        if (decoder.decodeQueueSize > 150) {
           void restartStream()
           return
         }
@@ -366,14 +384,18 @@ export default Plugin.define({
         streamStartedAt = Date.now()
         lastFrameAt = 0
         frameTimestamp = 0
+        closeDecoder()
         setStatus("실시간 영상 연결 중…")
         try {
-          const result = (await call().streamStart(serialArg())) as unknown as OkResult
+          const result = (await call().streamStart(serialArg())) as unknown as StreamStartResult
           if (disposed) return
           if (!result.ok) {
             fallbackToPoll(result.message || "영상 스트림을 시작하지 못했습니다 — 사진 모드로 전환했습니다.")
             return
           }
+          currentStreamId = result.streamId
+          expectedSeq = 0
+          streamGeneration++
           setStatus("실시간 영상 — 화면을 클릭하면 탭합니다")
         } catch (error) {
           if (!disposed) fallbackToPoll(`영상 스트림 오류: ${errorMessage(error)}`)
@@ -381,13 +403,70 @@ export default Plugin.define({
       }
 
       const restartStream = async () => {
-        closeDecoder()
+        if (restartInFlight || disposed) return
+        restartInFlight = true
         try {
-          await call().streamStop({})
-        } catch {
-          // 재시작 전 정리는 실패해도 새 스트림 시작이 우선
+          closeDecoder()
+          try {
+            await call().streamStop({})
+          } catch {
+            // 재시작 전 정리는 실패해도 새 스트림 시작이 우선
+          }
+          await startStream()
+        } finally {
+          restartInFlight = false
         }
-        await startStream()
+      }
+
+      /**
+       * 서버 버퍼에서 프레임을 순번대로 꺼낸다.
+       * 순번이 건너뛰면(gap) 뒤 프레임으로 참조가 깨지므로 공급하지 않고
+       * 키프레임부터 다시 받기 위해 스트림을 재시작한다.
+       */
+      const streamLoop = async () => {
+        while (!disposed && streaming()) {
+          const generation = streamGeneration
+          const streamId = currentStreamId
+          const seq = expectedSeq
+          if (!streamId) {
+            await sleep(100)
+            continue
+          }
+          while (!disposed && streaming() && decoder && decoder.decodeQueueSize > 30) {
+            await sleep(20)
+          }
+          if (disposed || !streaming()) break
+          if (generation !== streamGeneration) continue
+          let result: StreamFrameResult
+          try {
+            result = (await call().streamFrame({ streamId, seq, waitMs: 2000 })) as unknown as StreamFrameResult
+          } catch (error) {
+            if (!disposed && generation === streamGeneration) {
+              fallbackToPoll(`영상 스트림 오류: ${errorMessage(error)}`)
+            }
+            break
+          }
+          if (disposed) break
+          if (generation !== streamGeneration) continue
+          if (!result.ok) {
+            fallbackToPoll(result.message || "영상 프레임을 가져오지 못했습니다 — 사진 모드로 전환했습니다.")
+            break
+          }
+          if (result.gap || result.seq !== seq) {
+            setStatus("영상 일부가 누락돼 다시 연결합니다…")
+            await restartStream()
+            continue
+          }
+          if (result.ended) {
+            fallbackToPoll(
+              result.message ? `${result.message} — 사진 모드로 전환했습니다.` : "영상 스트림 종료 — 사진 모드로 전환했습니다.",
+            )
+            break
+          }
+          if (!result.hasFrame) continue
+          expectedSeq = seq + 1
+          feedFrame(result)
+        }
       }
 
       const pollLoop = async () => {
@@ -410,40 +489,15 @@ export default Plugin.define({
       }
 
       onMount(() => {
-        try {
-          unsubscribes.push(
-            call().events.on("frame", (event) => {
-              const payload = event as unknown as { data?: StreamFrameEvent }
-              const frame = payload.data ?? (event as unknown as StreamFrameEvent)
-              if (frame && typeof frame.dataBase64 === "string") feedFrame(frame)
-            }),
-          )
-          unsubscribes.push(
-            call().events.on("streamStatus", (event) => {
-              const payload = event as unknown as { data?: { message: string; serial: string } }
-              const data = payload.data ?? (event as unknown as { message: string; serial: string })
-              if (!disposed && data?.message) {
-                fallbackToPoll(`${data.message} — 사진 모드로 전환했습니다.`)
-              }
-            }),
-          )
-        } catch {
-          // 이벤트 구독 불가 시 사진 폴링으로 동작
-          setStreaming(false)
-        }
         void refreshDevices()
-        void startStream()
+        void (async () => {
+          await startStream()
+          await streamLoop()
+        })()
         void pollLoop()
       })
       onCleanup(() => {
         disposed = true
-        for (const unsubscribe of unsubscribes) {
-          try {
-            unsubscribe()
-          } catch {
-            // 정리 중 예외 무시
-          }
-        }
         closeDecoder()
         void call()
           .streamStop({})

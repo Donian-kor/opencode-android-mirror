@@ -35,16 +35,58 @@ export default Plugin.define({
     }
 
     let activeStream: StreamHandle | undefined
-    let emitFrame: ((frame: StreamFrame) => void) | undefined
-    let emitStatus: ((message: string, serial: string) => void) | undefined
+
+    // 프레임은 세션 버퍼에 쌓고 패널이 순서대로 꺼내 간다(RPC 폴링).
+    // 이벤트 푸시는 프레임이 누락되면 키프레임이 거의 없는 H.264에서
+    // 복구할 수 없으므로, 순번으로 누락을 감지해 재연결할 수 있게 했다.
+    interface StreamSession {
+      id: number
+      frames: StreamFrame[]
+      baseSeq: number
+      ended: boolean
+      error?: string
+      waiters: Set<() => void>
+    }
+    let session: StreamSession | undefined
+    let nextStreamId = 0
+    const STREAM_BUFFER_LIMIT = 900
+    const STREAM_BUFFER_TRIM = 300
+
+    const notifySession = (target: StreamSession) => {
+      const waiters = [...target.waiters]
+      target.waiters.clear()
+      for (const waiter of waiters) waiter()
+    }
+
+    const waitForChange = (target: StreamSession, timeoutMs: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          resolve()
+          return
+        }
+        let done = () => {}
+        const timer = setTimeout(() => done(), timeoutMs)
+        done = () => {
+          clearTimeout(timer)
+          target.waiters.delete(done)
+          signal?.removeEventListener("abort", done)
+          resolve()
+        }
+        signal?.addEventListener("abort", done)
+        target.waiters.add(done)
+      })
 
     const stopStream = async () => {
       const current = activeStream
       activeStream = undefined
+      if (session) {
+        session.ended = true
+        notifySession(session)
+      }
       if (current) await current.stop()
     }
 
-    const registration = await ctx.rpc.register(AndroidPanel, {
+    await ctx.rpc.register(AndroidPanel, {
       devices: async () => {
         try {
           return { ok: true, message: "", devices: await adb.listDevices(base) }
@@ -142,18 +184,94 @@ export default Plugin.define({
         const value = input as { serial?: string }
         try {
           await stopStream()
+          const current: StreamSession = {
+            id: ++nextStreamId,
+            frames: [],
+            baseSeq: 0,
+            ended: false,
+            waiters: new Set(),
+          }
+          session = current
           let handle!: StreamHandle
           handle = await startAdbStream(base, value.serial, {
-            onFrame: (frame) => emitFrame?.(frame),
+            onFrame: (frame) => {
+              if (session !== current) return
+              current.frames.push(frame)
+              if (current.frames.length > STREAM_BUFFER_LIMIT) {
+                current.frames.splice(0, STREAM_BUFFER_TRIM)
+                current.baseSeq += STREAM_BUFFER_TRIM
+              }
+              notifySession(current)
+            },
             onError: (message) => {
               if (activeStream === handle) activeStream = undefined
-              emitStatus?.(message, handle.serial)
+              if (session === current) {
+                current.error = message
+                current.ended = true
+                notifySession(current)
+              }
             },
           })
           activeStream = handle
-          return ok(`스트림 시작: ${handle.serial} ${handle.width}x${handle.height}`)
+          return {
+            ok: true,
+            message: `스트림 시작: ${handle.serial} ${handle.width}x${handle.height}`,
+            streamId: current.id,
+          }
         } catch (error) {
-          return fail(error)
+          return { ok: false, message: messageOf(error), streamId: 0 }
+        }
+      },
+      streamFrame: async (input, context) => {
+        const value = input as { streamId: number; seq: number; waitMs?: number }
+        const empty = {
+          ok: true,
+          message: "",
+          streamId: value.streamId,
+          seq: value.seq,
+          hasFrame: false,
+          ended: false,
+          gap: false,
+          dataBase64: "",
+          configBase64: "",
+          key: false,
+          width: 0,
+          height: 0,
+          deviceWidth: 0,
+          deviceHeight: 0,
+          serial: "",
+        }
+        const current = session
+        if (!current || current.id !== value.streamId) return { ...empty, ended: true }
+        const waitMs = Math.min(Math.max(value.waitMs ?? 2000, 100), 10_000)
+        const deadline = Date.now() + waitMs
+        for (;;) {
+          if (value.seq < current.baseSeq) return { ...empty, gap: true }
+          const frame = current.frames[value.seq - current.baseSeq]
+          if (frame) {
+            return {
+              ok: true,
+              message: "",
+              streamId: current.id,
+              seq: value.seq,
+              hasFrame: true,
+              ended: false,
+              gap: false,
+              dataBase64: frame.data.toString("base64"),
+              configBase64: frame.config ? frame.config.toString("base64") : "",
+              key: frame.key,
+              width: frame.width,
+              height: frame.height,
+              deviceWidth: frame.deviceWidth,
+              deviceHeight: frame.deviceHeight,
+              serial: frame.serial,
+            }
+          }
+          if (current.ended) return { ...empty, ended: true, message: current.error || "" }
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) return empty
+          await waitForChange(current, remaining, context.signal)
+          if (context.signal.aborted) return empty
         }
       },
       streamStop: async () => {
@@ -174,24 +292,6 @@ export default Plugin.define({
         }
       },
     })
-
-    emitFrame = (frame) => {
-      void registration.events
-        .emit("frame", {
-          dataBase64: frame.data.toString("base64"),
-          configBase64: frame.config ? frame.config.toString("base64") : "",
-          key: frame.key,
-          width: frame.width,
-          height: frame.height,
-          deviceWidth: frame.deviceWidth,
-          deviceHeight: frame.deviceHeight,
-          serial: frame.serial,
-        })
-        .catch(() => {})
-    }
-    emitStatus = (message, serial) => {
-      void registration.events.emit("streamStatus", { message, serial }).catch(() => {})
-    }
 
     await ctx.tool.transform((editor) => {
       editor.namespace({

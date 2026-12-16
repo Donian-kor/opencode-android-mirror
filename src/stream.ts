@@ -34,8 +34,8 @@ export interface StreamHandle {
   stop: () => Promise<void>
 }
 
-const MAX_EDGE = 1280
-const BIT_RATE = 6_000_000
+const MAX_EDGE = 1024
+const BIT_RATE = 4_000_000
 
 function runTextOnce(adb: string, args: string[]): Promise<string> {
   return new Promise((resolvePromise, reject) => {
