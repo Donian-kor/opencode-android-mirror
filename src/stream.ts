@@ -1,10 +1,15 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { existsSync, statSync } from "node:fs"
+import { createServer, type Server as NetServer, type Socket } from "node:net"
+import { fileURLToPath } from "node:url"
 import { AdbError, pickSerial, resolveAdbPath, type AdbOptions } from "./adb"
 
 /**
- * 폰 화면을 `screenrecord` H.264로 실시간 전송한다.
+ * 폰 화면을 H.264로 실시간 전송한다.
+ * 기본 경로는 scrcpy 서버(번들 jar)로, 프레임 수를 제한하고 키프레임을 주기적으로 보내
+ * 지연이 쌓이지 않고 깨져도 빨리 복구된다. 실패하면 screenrecord 방식으로 폴백한다.
  * PNG 폴링은 캡처 1장에 수 초가 걸려 느리지만, H.264는 프레임 단위 스트림이라
- * 실제 기기와 거의 같은 속도로 보인다. 프레임은 Access Unit(픽처 1장) 단위로 잘라서 넘긴다.
+ * 실제 기기와 거의 같은 속도로 보인다. 프레임은 Access Unit(픽처 1장) 단위로 다룬다.
  */
 
 export interface StreamFrame {
@@ -185,7 +190,7 @@ export class AnnexBParser {
   }
 }
 
-export async function startAdbStream(
+async function startScreenrecordStream(
   options: AdbOptions,
   explicit: string | undefined,
   callbacks: StreamCallbacks,
@@ -259,5 +264,273 @@ export async function startAdbStream(
       parser.flush()
       child.kill()
     },
+  }
+}
+
+const SCRCPY_VERSION = "5.1"
+const SCRCPY_JAR_LOCAL = fileURLToPath(new URL("../vendor/scrcpy-server-v5.1.jar", import.meta.url))
+const SCRCPY_JAR_REMOTE = "/data/local/tmp/scrcpy-server.jar"
+const SCRCPY_MAX_SIZE = 1024
+const SCRCPY_BIT_RATE = 4_000_000
+const SCRCPY_MAX_FPS = 30
+
+async function ensureScrcpyJar(adb: string, serial: string): Promise<void> {
+  if (!existsSync(SCRCPY_JAR_LOCAL)) {
+    throw new AdbError(`scrcpy 서버 파일이 없습니다: ${SCRCPY_JAR_LOCAL}`)
+  }
+  const localSize = statSync(SCRCPY_JAR_LOCAL).size
+  let remoteSize: number | undefined
+  try {
+    const out = await runTextOnce(adb, ["-s", serial, "shell", `stat -c %s ${SCRCPY_JAR_REMOTE}`])
+    const parsed = Number(out.trim())
+    if (Number.isFinite(parsed)) remoteSize = parsed
+  } catch {
+    remoteSize = undefined
+  }
+  if (remoteSize === localSize) return
+  await runTextOnce(adb, ["-s", serial, "push", SCRCPY_JAR_LOCAL, SCRCPY_JAR_REMOTE])
+}
+
+function removeReverseQuietly(adb: string, serial: string, socketName: string): Promise<void> {
+  const removal = runTextOnce(adb, ["-s", serial, "reverse", "--remove", `localabstract:${socketName}`])
+    .then(() => {})
+    .catch(() => {})
+  return Promise.race([removal, new Promise<void>((resolve) => setTimeout(resolve, 3000))])
+}
+
+async function startScrcpyStream(
+  options: AdbOptions,
+  explicit: string | undefined,
+  callbacks: StreamCallbacks,
+): Promise<StreamHandle> {
+  const adb = resolveAdbPath(options.adbPath)
+  const serial = await pickSerial(options, explicit)
+  const sizeText = await runTextOnce(adb, ["-s", serial, "shell", "wm", "size"])
+  const device = parseDisplaySize(sizeText)
+  if (!device) throw new AdbError(`화면 크기를 확인하지 못했습니다: ${sizeText.trim()}`)
+  await ensureScrcpyJar(adb, serial)
+
+  const scidHex = Math.floor(Math.random() * 0x7fffffff).toString(16).padStart(8, "0")
+  const socketName = `scrcpy_${scidHex}`
+  const tcpServer: NetServer = createServer()
+  await new Promise<void>((resolve, reject) => {
+    tcpServer.once("error", reject)
+    tcpServer.listen(0, "127.0.0.1", () => resolve())
+  })
+  const address = tcpServer.address()
+  if (!address || typeof address === "string") throw new AdbError("scrcpy용 로컬 포트를 열지 못했습니다")
+  const port = address.port
+
+  let socket: Socket | undefined
+  let child: ChildProcessWithoutNullStreams | undefined
+  let stopped = false
+  let ready = false
+  let streamWidth = 0
+  let streamHeight = 0
+  let pendingConfig: Buffer | null = null
+  let sentConfigKey = ""
+  let logTail = ""
+
+  let settleReject: ((error: Error) => void) | undefined
+  const fail = (message: string) => {
+    if (!ready && !stopped) settleReject?.(new Error(message))
+    else if (ready && !stopped) callbacks.onError(message)
+  }
+
+  try {
+    await runTextOnce(adb, ["-s", serial, "reverse", `localabstract:${socketName}`, `tcp:${port}`])
+  } catch (error) {
+    tcpServer.close()
+    throw new AdbError(`scrcpy 역방향 포트를 열지 못했습니다: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  const readyPromise = new Promise<{ width: number; height: number }>((resolveReady, rejectReadyInternal) => {
+    const timer = setTimeout(() => {
+      rejectReadyInternal(new Error(`scrcpy 첫 응답 시간 초과${logTail.trim() ? `: ${logTail.trim().split(/\r?\n/).slice(-2).join(" / ")}` : ""}`))
+    }, 10_000)
+    settleReject = (error) => {
+      clearTimeout(timer)
+      rejectReadyInternal(error)
+    }
+
+    tcpServer.on("connection", (conn: Socket) => {
+      if (socket) {
+        conn.destroy()
+        return
+      }
+      socket = conn
+      let buffer: Buffer = Buffer.alloc(0)
+      let stage: "codec" | "session" | "packets" = "codec"
+
+      const handleBuffer = () => {
+        for (;;) {
+          if (stage === "codec") {
+            if (buffer.length < 4) return
+            buffer = buffer.subarray(4)
+            stage = "session"
+            continue
+          }
+          if (stage === "session") {
+            if (buffer.length < 12) return
+            streamWidth = buffer.readUInt32BE(4)
+            streamHeight = buffer.readUInt32BE(8)
+            buffer = buffer.subarray(12)
+            stage = "packets"
+            if (!ready) {
+              ready = true
+              clearTimeout(timer)
+              resolveReady({ width: streamWidth, height: streamHeight })
+            }
+            continue
+          }
+          if (buffer.length < 12) return
+          const firstWord = buffer.readUInt32BE(0)
+          if ((firstWord & 0x80000000) !== 0 && (firstWord & 0x7fffffff) <= 1) {
+            // 세션 메타(화면 크기 변경 등): 12바이트만 소비한다
+            streamWidth = buffer.readUInt32BE(4)
+            streamHeight = buffer.readUInt32BE(8)
+            buffer = buffer.subarray(12)
+            continue
+          }
+          const ptsFlags = buffer.readBigUInt64BE(0)
+          const size = buffer.readUInt32BE(8)
+          if (buffer.length < 12 + size) return
+          const payload = Buffer.from(buffer.subarray(12, 12 + size))
+          buffer = buffer.subarray(12 + size)
+          if ((ptsFlags & (1n << 62n)) !== 0n) {
+            pendingConfig = payload
+            continue
+          }
+          const key = (ptsFlags & (1n << 61n)) !== 0n
+          let config: Buffer | null = null
+          if (pendingConfig) {
+            const configKey = pendingConfig.toString("hex")
+            if (configKey !== sentConfigKey) {
+              sentConfigKey = configKey
+              config = pendingConfig
+            }
+            pendingConfig = null
+          }
+          callbacks.onFrame({
+            data: payload,
+            key,
+            config,
+            width: streamWidth,
+            height: streamHeight,
+            deviceWidth: device.width,
+            deviceHeight: device.height,
+            serial,
+          })
+        }
+      }
+
+      conn.on("data", (chunk: Buffer) => {
+        buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk
+        try {
+          handleBuffer()
+        } catch (error) {
+          fail(`scrcpy 패킷 처리 실패: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      })
+      conn.on("error", (error) => {
+        fail(`scrcpy 소켓 오류: ${error.message}`)
+      })
+      conn.on("close", () => {
+        if (!stopped) fail("scrcpy 소켓이 닫혔습니다")
+      })
+    })
+
+    child = spawn(
+      adb,
+      [
+        "-s",
+        serial,
+        "shell",
+        `CLASSPATH=${SCRCPY_JAR_REMOTE}`,
+        "app_process",
+        "/",
+        "com.genymobile.scrcpy.Server",
+        SCRCPY_VERSION,
+        `scid=${scidHex}`,
+        "video=true",
+        "audio=false",
+        "control=false",
+        `max_size=${SCRCPY_MAX_SIZE}`,
+        `video_bit_rate=${SCRCPY_BIT_RATE}`,
+        `max_fps=${SCRCPY_MAX_FPS}`,
+        "send_device_meta=false",
+        "send_dummy_byte=false",
+        "video_codec_options=i-frame-interval=2",
+      ],
+      { windowsHide: true },
+    )
+    child.stdout.on("data", (chunk: Buffer) => {
+      logTail = (logTail + chunk.toString("utf8")).slice(-1000)
+    })
+    child.stderr.on("data", (chunk: Buffer) => {
+      logTail = (logTail + chunk.toString("utf8")).slice(-1000)
+    })
+    child.on("error", (error) => {
+      clearTimeout(timer)
+      rejectReadyInternal(error)
+    })
+    child.on("close", (code) => {
+      if (!ready) {
+        clearTimeout(timer)
+        rejectReadyInternal(
+          new Error(
+            `scrcpy 서버 조기 종료 (exit ${code})${logTail.trim() ? `: ${logTail.trim().split(/\r?\n/).slice(-3).join(" / ")}` : ""}`,
+          ),
+        )
+      } else if (!stopped) {
+        fail(`scrcpy 서버 종료 (exit ${code})`)
+      }
+    })
+  })
+
+  let sessionSize: { width: number; height: number }
+  try {
+    sessionSize = await readyPromise
+  } catch (error) {
+    stopped = true
+    socket?.destroy()
+    child?.kill()
+    tcpServer.close()
+    await removeReverseQuietly(adb, serial, socketName)
+    throw error instanceof Error ? error : new AdbError(String(error))
+  }
+
+  return {
+    serial,
+    width: sessionSize.width,
+    height: sessionSize.height,
+    deviceWidth: device.width,
+    deviceHeight: device.height,
+    stop: async () => {
+      stopped = true
+      socket?.destroy()
+      child?.kill()
+      tcpServer.close()
+      const killRemote = runTextOnce(adb, ["-s", serial, "shell", "pkill", "-f", "com.genymobile.scrcpy.Server"]).catch(() => {})
+      await Promise.race([killRemote, new Promise((resolve) => setTimeout(resolve, 3000))])
+      await removeReverseQuietly(adb, serial, socketName)
+    },
+  }
+}
+
+export async function startAdbStream(
+  options: AdbOptions,
+  explicit: string | undefined,
+  callbacks: StreamCallbacks,
+): Promise<StreamHandle> {
+  try {
+    return await startScrcpyStream(options, explicit, callbacks)
+  } catch (scrcpyError) {
+    try {
+      return await startScreenrecordStream(options, explicit, callbacks)
+    } catch (screenrecordError) {
+      const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+      throw new AdbError(`영상 시작 실패 (scrcpy: ${messageOf(scrcpyError)} / screenrecord: ${messageOf(screenrecordError)})`)
+    }
   }
 }

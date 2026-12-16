@@ -308,7 +308,7 @@ export default Plugin.define({
         if (!sps || !pps) return false
         const hex = (value: number) => value.toString(16).padStart(2, "0")
         const codec = `avc1.${hex(sps[1] ?? 0x64)}${hex(sps[2] ?? 0)}${hex(sps[3] ?? 0x28)}`
-        const key = `${codec}:${sps.length}:${pps.length}`
+        const key = `${codec}:${[...sps].map(hex).join("")}:${[...pps].map(hex).join("")}`
         if (decoder && decoderKey === key) return true
         closeDecoder()
         try {
