@@ -192,6 +192,8 @@ export default Plugin.define({
       let expectedSeq = 0
       let streamGeneration = 0
       let restartInFlight = false
+      let lastStreamAttemptAt = 0
+      let lastStreamError = ""
 
       const call = () => ctx.client.rpc(AndroidPanel)
       const serialArg = () => {
@@ -248,7 +250,11 @@ export default Plugin.define({
           if (result.changed && result.pngBase64) {
             setSrc(`data:image/png;base64,${result.pngBase64}`)
           }
-          setStatus("연결됨 — 사진을 보고 있습니다 (영상 실패 시 자동 전환)")
+          setStatus(
+            lastStreamError
+              ? `연결됨 — 사진 모드 (영상 실패: ${lastStreamError})`
+              : "연결됨 — 사진을 보고 있습니다 (영상 실패 시 자동 전환)",
+          )
         } catch (error) {
           if (!disposed) setStatus(errorMessage(error))
         } finally {
@@ -268,6 +274,7 @@ export default Plugin.define({
 
       const fallbackToPoll = (message?: string) => {
         if (disposed) return
+        if (message) lastStreamError = message.slice(0, 140)
         setStreaming(false)
         closeDecoder()
         if (message) setStatus(message)
@@ -375,6 +382,7 @@ export default Plugin.define({
 
       const startStream = async () => {
         if (disposed) return
+        lastStreamAttemptAt = Date.now()
         const hasDecoder = Boolean((globalThis as unknown as { VideoDecoder?: unknown }).VideoDecoder)
         const hasChunk = Boolean((globalThis as unknown as { EncodedVideoChunk?: unknown }).EncodedVideoChunk)
         if (!hasDecoder || !hasChunk) {
@@ -394,6 +402,13 @@ export default Plugin.define({
             fallbackToPoll(result.message || "영상 스트림을 시작하지 못했습니다 — 사진 모드로 전환했습니다.")
             return
           }
+          if (!result.streamId) {
+            fallbackToPoll(
+              "영상 스트림 응답에 세션 정보가 없습니다. 서버가 예전 버전일 수 있습니다 — /reload 또는 앱 재시작 후 다시 여세요.",
+            )
+            return
+          }
+          lastStreamError = ""
           currentStreamId = result.streamId
           expectedSeq = 0
           streamGeneration++
@@ -425,7 +440,11 @@ export default Plugin.define({
        * 키프레임부터 다시 받기 위해 스트림을 재시작한다.
        */
       const streamLoop = async () => {
-        while (!disposed && streaming()) {
+        while (!disposed) {
+          if (!streaming()) {
+            await sleep(500)
+            continue
+          }
           const generation = streamGeneration
           const streamId = currentStreamId
           const seq = expectedSeq
@@ -436,7 +455,8 @@ export default Plugin.define({
           while (!disposed && streaming() && decoder && decoder.decodeQueueSize > 30) {
             await sleep(20)
           }
-          if (disposed || !streaming()) break
+          if (disposed) break
+          if (!streaming()) continue
           if (generation !== streamGeneration) continue
           let result: StreamFrameResult
           try {
@@ -445,13 +465,13 @@ export default Plugin.define({
             if (!disposed && generation === streamGeneration) {
               fallbackToPoll(`영상 스트림 오류: ${errorMessage(error)}`)
             }
-            break
+            continue
           }
           if (disposed) break
           if (generation !== streamGeneration) continue
           if (!result.ok) {
             fallbackToPoll(result.message || "영상 프레임을 가져오지 못했습니다 — 사진 모드로 전환했습니다.")
-            break
+            continue
           }
           if (result.gap || result.seq !== seq) {
             setStatus("영상 일부가 누락돼 다시 연결합니다…")
@@ -462,7 +482,7 @@ export default Plugin.define({
             fallbackToPoll(
               result.message ? `${result.message} — 사진 모드로 전환했습니다.` : "영상 스트림 종료 — 사진 모드로 전환했습니다.",
             )
-            break
+            continue
           }
           if (!result.hasFrame) continue
           expectedSeq = seq + 1
@@ -475,11 +495,14 @@ export default Plugin.define({
           if (!streaming()) {
             const startedAt = Date.now()
             await refresh(false)
+            if (!disposed && !streaming() && Date.now() - lastStreamAttemptAt > 15_000) {
+              void startStream()
+            }
             const elapsed = Date.now() - startedAt
             await sleep(Math.max(0, pollMs - elapsed))
           } else {
             const now = Date.now()
-            const noFrameYet = lastFrameAt === 0 && now - streamStartedAt > 8_000
+            const noFrameYet = lastFrameAt === 0 && now - streamStartedAt > 15_000
             const stalled = lastFrameAt > 0 && now - lastFrameAt > 10_000
             if (noFrameYet || stalled) {
               fallbackToPoll("영상 응답이 없어 사진 모드로 전환했습니다.")
@@ -647,7 +670,10 @@ export default Plugin.define({
               disabled={busy()}
               onClick={() => {
                 if (streaming()) void restartStream()
-                else void refresh(true)
+                else {
+                  void startStream()
+                  void refresh(true)
+                }
               }}
             >
               새로고침
