@@ -176,6 +176,7 @@ export default Plugin.define({
       const [pairCode, setPairCode] = createSignal("")
       const [connectAddr, setConnectAddr] = createSignal("")
       const [streaming, setStreaming] = createSignal(false)
+      const [wirelessOpen, setWirelessOpen] = createSignal(false)
 
       let inflight = false
       let disposed = false
@@ -663,7 +664,26 @@ export default Plugin.define({
           </div>
 
           <div style={{ "border-top": "1px solid rgba(127,127,127,0.3)", "padding-top": "8px", display: "flex", "flex-direction": "column", gap: "6px" }}>
-            <strong style={{ "font-size": "12px" }}>무선 디버깅 연결</strong>
+            <button
+              type="button"
+              aria-expanded={wirelessOpen()}
+              onClick={() => setWirelessOpen(!wirelessOpen())}
+              style={{
+                display: "flex",
+                "align-items": "center",
+                "justify-content": "space-between",
+                width: "100%",
+                "text-align": "left",
+                "font-size": "12px",
+                "font-weight": "bold",
+                cursor: "pointer",
+              }}
+            >
+              <span>무선 디버깅 연결</span>
+              <span aria-hidden="true">{wirelessOpen() ? "▾" : "▸"}</span>
+            </button>
+            <Show when={wirelessOpen()}>
+              <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
             <span style={{ opacity: "0.7", "font-size": "12px" }}>
               폰에서 개발자 옵션 &gt; 무선 디버깅을 켜고, 페어링 주소·코드를 입력하세요.
             </span>
@@ -761,6 +781,8 @@ export default Plugin.define({
                 연결 해제
               </button>
             </div>
+              </div>
+            </Show>
           </div>
 
           <label style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
