@@ -39,8 +39,8 @@ export interface StreamHandle {
   stop: () => Promise<void>
 }
 
-const MAX_EDGE = 1024
-const BIT_RATE = 4_000_000
+const MAX_EDGE = 800
+const BIT_RATE = 2_500_000
 
 function runTextOnce(adb: string, args: string[]): Promise<string> {
   return new Promise((resolvePromise, reject) => {
@@ -74,6 +74,34 @@ function scaledEvenSize(width: number, height: number): { width: number; height:
   const scale = Math.min(1, MAX_EDGE / Math.max(width, height))
   const even = (value: number) => Math.max(2, Math.round(value / 2) * 2)
   return { width: even(width * scale), height: even(height * scale) }
+}
+
+const START3 = Buffer.from([0, 0, 1])
+
+/**
+ * Annex B Access Unit을 WebCodecs용 AVCC(4바이트 길이 접두사) 형식으로 바꾼다.
+ * 서버에서 변환해 GUI의 프레임당 JS 스캔 비용을 없앤다.
+ */
+export function toAvcc(data: Buffer): Buffer {
+  const starts: { nalStart: number; codeStart: number }[] = []
+  let from = 0
+  for (;;) {
+    const found = data.indexOf(START3, from)
+    if (found === -1) break
+    const codeStart = found > 0 && data[found - 1] === 0 ? found - 1 : found
+    starts.push({ nalStart: found + 3, codeStart })
+    from = found + 3
+  }
+  if (starts.length === 0) return data
+  const parts: Buffer[] = []
+  for (let i = 0; i < starts.length; i++) {
+    const nal = data.subarray(starts[i].nalStart, i + 1 < starts.length ? starts[i + 1].codeStart : data.length)
+    if (nal.length === 0) continue
+    const header = Buffer.alloc(4)
+    header.writeUInt32BE(nal.length, 0)
+    parts.push(header, Buffer.from(nal))
+  }
+  return parts.length ? Buffer.concat(parts) : data
 }
 
 /** NAL 헤더 다음의 first_mb_in_slice가 0인지 (새 픽처의 첫 슬라이스인지) Exp-Golomb으로 읽는다. */
@@ -270,8 +298,8 @@ async function startScreenrecordStream(
 const SCRCPY_VERSION = "5.1"
 const SCRCPY_JAR_LOCAL = fileURLToPath(new URL("../vendor/scrcpy-server-v5.1.jar", import.meta.url))
 const SCRCPY_JAR_REMOTE = "/data/local/tmp/scrcpy-server.jar"
-const SCRCPY_MAX_SIZE = 1024
-const SCRCPY_BIT_RATE = 4_000_000
+const SCRCPY_MAX_SIZE = 800
+const SCRCPY_BIT_RATE = 2_500_000
 const SCRCPY_MAX_FPS = 30
 
 async function ensureScrcpyJar(adb: string, serial: string): Promise<void> {

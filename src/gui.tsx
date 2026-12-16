@@ -32,7 +32,7 @@ interface DevicesResult extends OkResult {
   devices: DeviceEntry[]
 }
 
-interface StreamFrameEvent {
+interface StreamFrameEvent extends OkResult {
   dataBase64: string
   configBase64: string
   key: boolean
@@ -41,6 +41,7 @@ interface StreamFrameEvent {
   deviceWidth: number
   deviceHeight: number
   serial: string
+  seq: number
 }
 
 interface StreamStartResult extends OkResult {
@@ -53,6 +54,8 @@ interface StreamFrameResult extends StreamFrameEvent, OkResult {
   hasFrame: boolean
   ended: boolean
   gap: boolean
+  latestSeq: number
+  frames?: StreamFrameEvent[]
 }
 
 function base64ToBytes(base64: string): Uint8Array {
@@ -344,6 +347,33 @@ export default Plugin.define({
         }
       }
 
+      /** Annex B 시작 코드가 없으면 이미 AVCC 형식으로 온 프레임으로 본다. */
+      const isAnnexB = (bytes: Uint8Array) =>
+        bytes.length > 3 && bytes[0] === 0 && bytes[1] === 0 && (bytes[2] === 0 || bytes[2] === 1)
+
+      /** AVCC(Annex B 아님) 바이트를 그대로 디코더에 넣는다. 서버가 변환해 온 경우. */
+      const feedChunk = (frame: StreamFrameEvent) => {
+        const EncodedVideoChunkCtor = (
+          globalThis as unknown as { EncodedVideoChunk?: new (init: Record<string, unknown>) => unknown }
+        ).EncodedVideoChunk
+        if (!decoder || !EncodedVideoChunkCtor) {
+          fallbackToPoll("영상 디코딩 기능을 찾을 수 없습니다 — 사진 모드로 전환했습니다.")
+          return
+        }
+        try {
+          decoder.decode(
+            new EncodedVideoChunkCtor({
+              type: frame.key ? "key" : "delta",
+              timestamp: frameTimestamp,
+              data: base64ToBytes(frame.dataBase64),
+            }),
+          )
+          frameTimestamp += 16_667
+        } catch (error) {
+          fallbackToPoll(`영상 디코딩 오류: ${errorMessage(error)} — 사진 모드로 전환했습니다.`)
+        }
+      }
+
       const feedFrame = (frame: StreamFrameEvent) => {
         if (disposed) return
         lastFrameAt = Date.now()
@@ -360,8 +390,9 @@ export default Plugin.define({
           void restartStream()
           return
         }
+        const data = base64ToBytes(frame.dataBase64)
         try {
-          const data = annexBToAvcc(base64ToBytes(frame.dataBase64))
+          const chunkData = isAnnexB(data) ? annexBToAvcc(data) : data
           const EncodedVideoChunkCtor = (
             globalThis as unknown as { EncodedVideoChunk?: new (init: Record<string, unknown>) => unknown }
           ).EncodedVideoChunk
@@ -373,7 +404,7 @@ export default Plugin.define({
             new EncodedVideoChunkCtor({
               type: frame.key ? "key" : "delta",
               timestamp: frameTimestamp,
-              data,
+              data: chunkData,
             }),
           )
           frameTimestamp += 16_667
@@ -462,7 +493,7 @@ export default Plugin.define({
           if (generation !== streamGeneration) continue
           let result: StreamFrameResult
           try {
-            result = (await call().streamFrame({ streamId, seq, waitMs: 2000 })) as unknown as StreamFrameResult
+            result = (await call().streamFrame({ streamId, seq, waitMs: 1500 })) as unknown as StreamFrameResult
           } catch (error) {
             if (!disposed && generation === streamGeneration) {
               fallbackToPoll(`영상 스트림 오류: ${errorMessage(error)}`)
@@ -487,8 +518,14 @@ export default Plugin.define({
             continue
           }
           if (!result.hasFrame) continue
-          expectedSeq = seq + 1
-          feedFrame(result)
+          const batch = result.frames && result.frames.length > 1 ? result.frames : [result]
+          for (const frame of batch) {
+            if (frame.configBase64) configureDecoder(base64ToBytes(frame.configBase64), frame.width, frame.height)
+            feedFrame(frame)
+            if (frame.seq !== seq) break
+            expectedSeq = frame.seq + 1
+          }
+          if (result.hasFrame) lastFrameAt = Date.now()
         }
       }
 

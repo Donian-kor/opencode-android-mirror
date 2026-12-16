@@ -240,15 +240,39 @@ export default Plugin.define({
           deviceWidth: 0,
           deviceHeight: 0,
           serial: "",
+          latestSeq: value.seq,
+          frames: [] as unknown[],
         }
         const current = session
-        if (!current || current.id !== value.streamId) return { ...empty, ended: true }
+        if (!current || current.id !== value.streamId) return { ...empty, ended: true, latestSeq: 0 }
+        const latestSeq = current.baseSeq + current.frames.length - 1
         const waitMs = Math.min(Math.max(value.waitMs ?? 2000, 100), 10_000)
         const deadline = Date.now() + waitMs
         for (;;) {
-          if (value.seq < current.baseSeq) return { ...empty, gap: true }
-          const frame = current.frames[value.seq - current.baseSeq]
-          if (frame) {
+          if (value.seq < current.baseSeq) return { ...empty, gap: true, latestSeq }
+          const frames: unknown[] = []
+          if (latestSeq > value.seq) {
+            for (let index = value.seq; index <= latestSeq; index++) {
+              const frame = current.frames[index - current.baseSeq]
+              if (!frame) break
+              frames.push({
+                seq: index,
+                dataBase64: frame.data.toString("base64"),
+                configBase64: frame.config ? frame.config.toString("base64") : "",
+                key: frame.key,
+                width: frame.width,
+                height: frame.height,
+                deviceWidth: frame.deviceWidth,
+                deviceHeight: frame.deviceHeight,
+                serial: frame.serial,
+              })
+              if (frames.length >= 8) break
+            }
+          }
+          // 서버가 scrcpy로 붙으면 프레임은 AVCC(길이 접두사) 형식이다.
+          // 첫 프레임에만 SPS/PPS가 붙어 오므로 디코더가 설정을 다시 잡게 한다.
+          if (frames.length > 0) {
+            const first = frames[0] as { dataBase64: string; key: boolean; width: number; height: number; serial: string }
             return {
               ok: true,
               message: "",
@@ -257,21 +281,23 @@ export default Plugin.define({
               hasFrame: true,
               ended: false,
               gap: false,
-              dataBase64: frame.data.toString("base64"),
-              configBase64: frame.config ? frame.config.toString("base64") : "",
-              key: frame.key,
-              width: frame.width,
-              height: frame.height,
-              deviceWidth: frame.deviceWidth,
-              deviceHeight: frame.deviceHeight,
-              serial: frame.serial,
+              dataBase64: first.dataBase64,
+              configBase64: "",
+              key: first.key,
+              width: first.width,
+              height: first.height,
+              deviceWidth: first.width,
+              deviceHeight: first.height,
+              serial: first.serial,
+              latestSeq,
+              frames,
             }
           }
-          if (current.ended) return { ...empty, ended: true, message: current.error || "" }
+          if (current.ended) return { ...empty, ended: true, message: current.error || "", latestSeq }
           const remaining = deadline - Date.now()
-          if (remaining <= 0) return empty
+          if (remaining <= 0) return { ...empty, latestSeq }
           await waitForChange(current, remaining, context.signal)
-          if (context.signal.aborted) return empty
+          if (context.signal.aborted) return { ...empty, latestSeq }
         }
       },
       streamStop: async () => {
