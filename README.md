@@ -51,8 +51,8 @@ OpenCode Desktop 안에서 **실기기(Android) 화면을 보면서** 개발하�
 1. 저장소를 클론하고 의존성을 설치한 뒤 GUI 번들을 빌드합니다:
 
    ```powershell
-   git clone https://github.com/Donian-kor/opencode-android-panel.git
-   cd opencode-android-panel
+   git clone https://github.com/Donian-kor/opencode-android-mirror.git
+   cd opencode-android-mirror
    npm install
    npm run build
    ```
@@ -65,7 +65,7 @@ OpenCode Desktop 안에서 **실기기(Android) 화면을 보면서** 개발하�
 
    ```jsonc
    {
-     "plugins": ["C:/path/to/opencode-android-panel"]
+     "plugins": ["C:/path/to/opencode-android-mirror"]
    }
    ```
 
@@ -102,7 +102,7 @@ OpenCode Desktop 안에서 **실기기(Android) 화면을 보면서** 개발하�
 {
   "plugins": [
     {
-      "package": "C:/…/opencode-android-panel",
+      "package": "C:/…/opencode-android-mirror",
       "options": { "adbPath": "C:/…/platform-tools/adb.exe", "serial": "기기시리얼", "pollMs": 250 }
     }
   ]

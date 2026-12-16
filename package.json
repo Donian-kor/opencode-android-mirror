@@ -1,10 +1,14 @@
 {
-  "name": "opencode-android-panel",
+  "name": "opencode-android-mirror",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "files": ["src", "dist", "vendor"],
   "description": "OpenCode Desktop plugin: view and control a real Android device over adb inside OpenCode",
+  "files": [
+    "src",
+    "dist",
+    "vendor"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
