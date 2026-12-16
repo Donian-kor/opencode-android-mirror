@@ -245,10 +245,11 @@ export default Plugin.define({
         }
         const current = session
         if (!current || current.id !== value.streamId) return { ...empty, ended: true, latestSeq: 0 }
-        const latestSeq = current.baseSeq + current.frames.length - 1
         const waitMs = Math.min(Math.max(value.waitMs ?? 2000, 100), 10_000)
         const deadline = Date.now() + waitMs
         for (;;) {
+          // 대기 중에 새 프레임이 도착할 수 있으므로 매 반복마다 다시 계산한다.
+          const latestSeq = current.baseSeq + current.frames.length - 1
           if (value.seq < current.baseSeq) return { ...empty, gap: true, latestSeq }
           const frames: unknown[] = []
           if (latestSeq > value.seq) {
