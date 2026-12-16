@@ -31,8 +31,9 @@ export const AndroidPanel = Rpc.define({
               properties: {
                 serial: { type: "string" },
                 state: { type: "string" },
+                model: { type: "string" },
               },
-              required: ["serial", "state"],
+              required: ["serial", "state", "model"],
               additionalProperties: false,
             },
           },

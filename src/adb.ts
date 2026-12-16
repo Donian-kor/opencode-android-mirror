@@ -14,6 +14,8 @@ export interface AdbOptions {
 export interface DeviceInfo {
   serial: string
   state: string
+  /** 기기 모델명 (예: SM-F926N). 알 수 없으면 빈 문자열. */
+  model: string
 }
 
 export class AdbError extends Error {}
@@ -105,11 +107,23 @@ function withSerial(args: string[], serial: string): string[] {
 }
 
 export async function listDevices(options: AdbOptions = {}): Promise<DeviceInfo[]> {
-  const text = await runText(["devices"], options)
+  const text = await runText(["devices", "-l"], options)
   const devices: DeviceInfo[] = []
   for (const line of text.split(/\r?\n/)) {
-    const match = /^(\S+)\s+(\S+)/.exec(line.trim())
-    if (match && match[1] !== "List") devices.push({ serial: match[1], state: match[2] })
+    const match = /^(\S+)\s+(\S+)(.*)$/.exec(line.trim())
+    if (!match || match[1] === "List") continue
+    const modelMatch = /model:(\S+)/.exec(match[3])
+    devices.push({ serial: match[1], state: match[2], model: modelMatch ? modelMatch[1] : "" })
+  }
+  // `adb devices -l`의 모델명은 언더스코어 표기(SM_F926N)라, 연결된 기기는 실제 모델명으로 보정한다.
+  for (const device of devices) {
+    if (device.state !== "device") continue
+    try {
+      const model = (await runText(["-s", device.serial, "shell", "getprop", "ro.product.model"], options)).trim()
+      if (model) device.model = model
+    } catch {
+      // 모델명 조회 실패 시 devices -l 값을 그대로 둔다
+    }
   }
   return devices
 }

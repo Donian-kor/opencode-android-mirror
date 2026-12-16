@@ -1,5 +1,5 @@
 import { Command, MenuItem, Panel, Plugin } from "@opencode/plugin/gui"
-import { For, Show, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js"
 import { AndroidPanel } from "./rpc"
 
 function errorMessage(error: unknown): string {
@@ -26,6 +26,7 @@ interface LogcatResult extends OkResult {
 interface DeviceEntry {
   serial: string
   state: string
+  model: string
 }
 
 interface DevicesResult extends OkResult {
@@ -157,10 +158,12 @@ export default Plugin.define({
   setup(ctx) {
     const pollMs =
       typeof ctx.options.pollMs === "number" && ctx.options.pollMs >= 100 ? ctx.options.pollMs : 250
+    // 탭 제목: 연결된 기기의 모델명이 확인되면 그 이름을 표시한다.
+    const [deviceName, setDeviceName] = createSignal("")
     const tab = {
       id: "main",
       get title() {
-        return ctx.t("panel.title")
+        return deviceName() || ctx.t("panel.title")
       },
     }
 
@@ -551,6 +554,14 @@ export default Plugin.define({
         }
       }
 
+      // 선택된 기기(없으면 첫 연결 기기)의 모델명을 탭 제목에 반영한다.
+      createEffect(() => {
+        const list = devices()
+        const selected = selectedSerial()
+        const target = list.find((device) => device.serial === selected) ?? list.find((device) => device.state === "device")
+        setDeviceName(target?.model || "")
+      })
+
       onMount(() => {
         void refreshDevices()
         void (async () => {
@@ -561,6 +572,7 @@ export default Plugin.define({
       })
       onCleanup(() => {
         disposed = true
+        setDeviceName("")
         closeDecoder()
         void call()
           .streamStop({})
