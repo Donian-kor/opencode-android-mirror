@@ -1,0 +1,27 @@
+{
+  "name": "opencode-android-panel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode Desktop plugin: view and control a real Android device over adb inside OpenCode",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc --noEmit",
+    "watch": "vite build --watch"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "solid-js": "^1.9.21",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4",
+    "vite-plugin-solid": "^2.11.17"
+  }
+}

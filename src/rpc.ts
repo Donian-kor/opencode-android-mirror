@@ -1,0 +1,156 @@
+import { Rpc } from "@opencode/plugin/rpc"
+
+const okOut = {
+  type: "object",
+  properties: {
+    ok: { type: "boolean" },
+    message: { type: "string" },
+  },
+  required: ["ok", "message"],
+  additionalProperties: false,
+} as const
+
+/**
+ * 계약: Desktop 패널(창) ↔ 서버 프로세스 사이 RPC.
+ * 모든 메서드는 예외 대신 { ok, message } 로 성공/실패를 반환한다.
+ */
+export const AndroidPanel = Rpc.define({
+  id: "android-panel",
+  methods: {
+    devices: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          message: { type: "string" },
+          devices: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                serial: { type: "string" },
+                state: { type: "string" },
+              },
+              required: ["serial", "state"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["ok", "message", "devices"],
+        additionalProperties: false,
+      },
+    },
+    screenshot: {
+      input: {
+        type: "object",
+        properties: {
+          serial: { type: "string" },
+          force: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          message: { type: "string" },
+          changed: { type: "boolean" },
+          pngBase64: { type: "string" },
+          width: { type: "integer" },
+          height: { type: "integer" },
+          serial: { type: "string" },
+        },
+        required: ["ok", "message", "changed", "pngBase64", "width", "height", "serial"],
+        additionalProperties: false,
+      },
+    },
+    tap: {
+      input: {
+        type: "object",
+        properties: {
+          x: { type: "integer" },
+          y: { type: "integer" },
+          serial: { type: "string" },
+        },
+        required: ["x", "y"],
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    swipe: {
+      input: {
+        type: "object",
+        properties: {
+          x1: { type: "integer" },
+          y1: { type: "integer" },
+          x2: { type: "integer" },
+          y2: { type: "integer" },
+          durationMs: { type: "integer" },
+          serial: { type: "string" },
+        },
+        required: ["x1", "y1", "x2", "y2"],
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    keyevent: {
+      input: {
+        type: "object",
+        properties: {
+          key: { type: "string" },
+          serial: { type: "string" },
+        },
+        required: ["key"],
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    install: {
+      input: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          serial: { type: "string" },
+        },
+        required: ["path"],
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    launch: {
+      input: {
+        type: "object",
+        properties: {
+          package: { type: "string" },
+          serial: { type: "string" },
+        },
+        required: ["package"],
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    logcat: {
+      input: {
+        type: "object",
+        properties: {
+          lines: { type: "integer" },
+          filter: { type: "string" },
+          serial: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          message: { type: "string" },
+          text: { type: "string" },
+        },
+        required: ["ok", "message", "text"],
+        additionalProperties: false,
+      },
+    },
+  },
+  events: {},
+})
