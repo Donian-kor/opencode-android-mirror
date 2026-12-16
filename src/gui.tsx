@@ -204,6 +204,8 @@ export default Plugin.define({
         (await call().screenshot({ force, ...serialArg() })) as unknown as ScreenshotResult
       const tap = async (x: number, y: number) =>
         (await call().tap({ x, y, ...serialArg() })) as unknown as OkResult
+      const swipe = async (x1: number, y1: number, x2: number, y2: number, durationMs: number) =>
+        (await call().swipe({ x1, y1, x2, y2, durationMs, ...serialArg() })) as unknown as OkResult
       const key = async (name: string) =>
         (await call().keyevent({ key: name, ...serialArg() })) as unknown as OkResult
       const install = async (path: string) =>
@@ -412,7 +414,7 @@ export default Plugin.define({
           currentStreamId = result.streamId
           expectedSeq = 0
           streamGeneration++
-          setStatus("실시간 영상 — 화면을 클릭하면 탭합니다")
+          setStatus("실시간 영상 — 클릭은 탭, 드래그는 스와이프")
         } catch (error) {
           if (!disposed) fallbackToPoll(`영상 스트림 오류: ${errorMessage(error)}`)
         }
@@ -541,26 +543,65 @@ export default Plugin.define({
         }
       }
 
-      const mapClick = (event: MouseEvent, element: HTMLElement): { x: number; y: number } | undefined => {
+      const mapPoint = (
+        clientX: number,
+        clientY: number,
+        element: HTMLElement,
+      ): { x: number; y: number } | undefined => {
         const size = deviceDims ?? dims()
         if (!size) return undefined
         const rect = element.getBoundingClientRect()
         if (rect.width === 0 || rect.height === 0) return undefined
+        const px = Math.round(((clientX - rect.left) / rect.width) * size.w)
+        const py = Math.round(((clientY - rect.top) / rect.height) * size.h)
         return {
-          x: Math.round(((event.clientX - rect.left) / rect.width) * size.w),
-          y: Math.round(((event.clientY - rect.top) / rect.height) * size.h),
+          x: Math.min(Math.max(px, 0), size.w - 1),
+          y: Math.min(Math.max(py, 0), size.h - 1),
         }
       }
 
-      const onImageClick = (event: MouseEvent) => {
-        const point = mapClick(event, event.currentTarget as HTMLElement)
-        if (!point) return
+      // 클릭은 탭, 드래그는 스와이프로 보낸다. 이동 거리가 작으면 탭으로 취급한다.
+      let dragStart: { clientX: number; clientY: number; at: number; pointerId: number } | undefined
+
+      const onPointerDown = (event: PointerEvent) => {
+        if (event.pointerType === "mouse" && event.button !== 0) return
+        dragStart = { clientX: event.clientX, clientY: event.clientY, at: performance.now(), pointerId: event.pointerId }
+        try {
+          ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+        } catch {
+          // 캡처 실패 시에도 요소 위에서 놓으면 처리된다
+        }
+      }
+
+      const onPointerUp = (event: PointerEvent) => {
+        const start = dragStart
+        dragStart = undefined
+        if (!start || event.pointerId !== start.pointerId) return
+        const element = event.currentTarget as HTMLElement
+        const from = mapPoint(start.clientX, start.clientY, element)
+        const to = mapPoint(event.clientX, event.clientY, element)
+        if (!from || !to) return
+        const moved = Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY)
+        if (moved < 8) {
+          void act(
+            () => tap(to.x, to.y),
+            async () => {
+              await refresh(true)
+            },
+          )
+          return
+        }
+        const durationMs = Math.min(Math.max(Math.round(performance.now() - start.at), 120), 1200)
         void act(
-          () => tap(point.x, point.y),
+          () => swipe(from.x, from.y, to.x, to.y, durationMs),
           async () => {
             await refresh(true)
           },
         )
+      }
+
+      const onPointerCancel = () => {
+        dragStart = undefined
       }
 
       const loadLogcat = async () => {
@@ -650,8 +691,8 @@ export default Plugin.define({
                 <img
                   src={src()}
                   alt="Android screen"
-                  onClick={onImageClick}
-                  style={{ width: "100%", "border-radius": "8px", background: "#000", cursor: "pointer" }}
+                  onPointerDown={onPointerDown} onPointerUp={onPointerUp} onPointerCancel={onPointerCancel}
+                  style={{ width: "100%", "border-radius": "8px", background: "#000", cursor: "pointer", "touch-action": "none" }}
                 />
               </Show>
             }
@@ -660,8 +701,8 @@ export default Plugin.define({
               ref={(el) => {
                 canvasEl = el
               }}
-              onClick={onImageClick}
-              style={{ width: "100%", "border-radius": "8px", background: "#000", cursor: "pointer" }}
+              onPointerDown={onPointerDown} onPointerUp={onPointerUp} onPointerCancel={onPointerCancel}
+              style={{ width: "100%", "border-radius": "8px", background: "#000", cursor: "pointer", "touch-action": "none" }}
             />
           </Show>
 
