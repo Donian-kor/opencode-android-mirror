@@ -114,23 +114,48 @@ export async function listDevices(options: AdbOptions = {}): Promise<DeviceInfo[
   return devices
 }
 
+let cachedSerial: string | undefined
+
+function rememberSerial(serial: string): string {
+  cachedSerial = serial
+  return serial
+}
+
+function forgetSerial(): void {
+  cachedSerial = undefined
+}
+
 /** 명시 시리얼이 있으면 검증하고, 없으면 device 상태인 첫 기기를 고른다. */
 export async function pickSerial(options: AdbOptions = {}, explicit?: string): Promise<string> {
   const devices = await listDevices(options)
   const wanted = explicit ?? options.serial
   if (wanted) {
     const found = devices.find((device) => device.serial === wanted)
-    if (found?.state === "device") return wanted
+    if (found?.state === "device") return rememberSerial(wanted)
     throw new AdbError(
       `기기를 찾을 수 없습니다: ${wanted} (현재: ${devices.map((d) => `${d.serial}=${d.state}`).join(", ") || "없음"})`,
     )
   }
   const ready = devices.find((device) => device.state === "device")
-  if (ready) return ready.serial
+  if (ready) return rememberSerial(ready.serial)
   if (devices.some((device) => device.state === "unauthorized")) {
     throw new AdbError("폰에서 USB/무선 디버깅 허용 팝업을 확인하세요. (unauthorized 상태)")
   }
   throw new AdbError("연결된 Android 기기가 없습니다. 폰에서 개발자 옵션의 USB/무선 디버깅이 켜져 있는지 확인하세요.")
+}
+
+/**
+ * 매 연산마다 `adb devices`를 새로 실행하지 않으려는 빠른 경로.
+ * 명시 시리얼이 있으면 검증하고, 없으면 마지막으로 성공한 시리얼을 재사용한다.
+ * 재사용 시리얼이 죽었으면 호출부(캡처)가 실패를 보고 캐시를 지우고 다시 고른다.
+ */
+async function fastSerial(
+  options: AdbOptions = {},
+  explicit?: string,
+): Promise<{ serial: string; fromCache: boolean }> {
+  if (explicit ?? options.serial) return { serial: await pickSerial(options, explicit), fromCache: false }
+  if (cachedSerial) return { serial: cachedSerial, fromCache: true }
+  return { serial: await pickSerial(options, explicit), fromCache: false }
 }
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47])
@@ -155,13 +180,23 @@ export interface Capture {
   height: number
 }
 
-/** 실제 화면 PNG 한 장 캡처 (캐시 없음). */
-export async function captureScreenshot(options: AdbOptions = {}, explicit?: string): Promise<Capture> {
-  const serial = await pickSerial(options, explicit)
+async function captureOnce(options: AdbOptions, serial: string): Promise<Capture> {
   const raw = await runAdb(withSerial(["exec-out", "screencap", "-p"], serial), options, { binary: true })
   const buffer = pngBody(raw)
   const { width, height } = pngDimensions(buffer)
   return { serial, buffer, width, height }
+}
+
+/** 실제 화면 PNG 한 장 캡처. 캐시한 시리얼이 죽었으면 다시 골라 한 번 더 시도한다. */
+export async function captureScreenshot(options: AdbOptions = {}, explicit?: string): Promise<Capture> {
+  const first = await fastSerial(options, explicit)
+  try {
+    return await captureOnce(options, first.serial)
+  } catch (error) {
+    if (!first.fromCache) throw error
+    forgetSerial()
+    return captureOnce(options, await pickSerial(options, explicit))
+  }
 }
 
 const lastHashBySerial = new Map<string, string>()
@@ -202,7 +237,7 @@ function assertPoint(x: number, y: number): void {
 
 export async function tap(options: AdbOptions, x: number, y: number, explicit?: string): Promise<string> {
   assertPoint(x, y)
-  const serial = await pickSerial(options, explicit)
+  const serial = (await fastSerial(options, explicit)).serial
   await runText(withSerial(["shell", "input", "tap", String(x), String(y)], serial), options)
   return serial
 }
@@ -221,7 +256,7 @@ export async function swipe(
   if (!Number.isInteger(durationMs) || durationMs < 0 || durationMs > 10_000) {
     throw new AdbError(`스와이프 시간이 올바르지 않습니다: ${durationMs}ms`)
   }
-  const serial = await pickSerial(options, explicit)
+  const serial = (await fastSerial(options, explicit)).serial
   await runText(
     withSerial(["shell", "input", "swipe", String(x1), String(y1), String(x2), String(y2), String(durationMs)], serial),
     options,
@@ -239,7 +274,7 @@ const KEYCODE_ALIASES: Record<string, string> = {
 export async function keyevent(options: AdbOptions, key: string, explicit?: string): Promise<string> {
   const code = KEYCODE_ALIASES[key.toLowerCase()] ?? (/^KEYCODE_[A-Z0-9_]+$/.test(key) ? key : undefined)
   if (!code) throw new AdbError(`키를 알 수 없습니다: ${key} (back/home/enter/recents 또는 KEYCODE_* 사용)`)
-  const serial = await pickSerial(options, explicit)
+  const serial = (await fastSerial(options, explicit)).serial
   await runText(withSerial(["shell", "input", "keyevent", code], serial), options)
   return serial
 }
@@ -250,7 +285,7 @@ export async function installApk(options: AdbOptions, apkPath: string, explicit?
     throw new AdbError(`APK 파일이 없습니다: ${resolved}`)
   }
   if (!/\.apk$/i.test(resolved)) throw new AdbError("APK 파일(.apk)만 설치할 수 있습니다.")
-  const serial = await pickSerial(options, explicit)
+  const serial = (await fastSerial(options, explicit)).serial
   const output = await runText(withSerial(["install", "-r", resolved], serial), options, { timeoutMs: 300_000 })
   if (!/Success/.test(output)) throw new AdbError(`설치 실패: ${tailText(output) || "adb 출력 없음"}`)
   return `설치 완료: ${resolved}`
@@ -260,7 +295,7 @@ const PACKAGE_PATTERN = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/
 
 export async function launchPackage(options: AdbOptions, pkg: string, explicit?: string): Promise<string> {
   if (!PACKAGE_PATTERN.test(pkg)) throw new AdbError(`패키지명이 올바르지 않습니다: ${pkg}`)
-  const serial = await pickSerial(options, explicit)
+  const serial = (await fastSerial(options, explicit)).serial
   const output = await runText(
     withSerial(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], serial),
     options,
@@ -271,6 +306,55 @@ export async function launchPackage(options: AdbOptions, pkg: string, explicit?:
   return `실행 요청 완료: ${pkg}`
 }
 
+/** 무선 디버깅 주소 "호스트:포트" 검증. adb 인자는 배열로 넘기므로 셸 인젝션은 없지만 형식을 먼저 거른다. */
+function assertEndpoint(address: string): string {
+  const value = address.trim()
+  const match = /^([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*):(\d{1,5})$/.exec(
+    value,
+  )
+  if (!match) {
+    throw new AdbError(`주소가 올바르지 않습니다: ${value || "(빈 값)"} — 예: 192.168.0.10:37123 형식으로 입력하세요.`)
+  }
+  const port = Number(match[2])
+  if (port < 1 || port > 65535) throw new AdbError(`포트가 올바르지 않습니다: ${match[2]}`)
+  return value
+}
+
+/** Android 11+ 무선 디버깅 페어링: 폰 화면의 페어링 주소와 6자리 코드로 PC를 신뢰 등록한다. */
+export async function pairDevice(options: AdbOptions, address: string, code: string): Promise<string> {
+  const endpoint = assertEndpoint(address)
+  const pairingCode = code.trim()
+  if (!/^\d{6}$/.test(pairingCode)) throw new AdbError("페어링 코드는 숫자 6자리입니다.")
+  const output = await runText(["pair", endpoint, pairingCode], options, { timeoutMs: 60_000 })
+  if (/successfully paired/i.test(output)) return `페어링 완료: ${endpoint}`
+  throw new AdbError(`페어링 실패: ${tailText(output) || "adb 출력 없음"} — 폰의 페어링 주소와 코드가 맞는지 확인하세요.`)
+}
+
+/** 페어링 후 무선 디버깅 메인 화면의 연결 주소로 접속한다. */
+export async function connectDevice(options: AdbOptions, address: string): Promise<string> {
+  const endpoint = assertEndpoint(address)
+  const output = await runText(["connect", endpoint], options, { timeoutMs: 30_000 })
+  if (/failed|cannot|error/i.test(output)) {
+    throw new AdbError(`연결 실패: ${tailText(output) || "adb 출력 없음"}`)
+  }
+  if (/connected to/i.test(output)) {
+    forgetSerial()
+    return `연결됨: ${endpoint}`
+  }
+  throw new AdbError(`연결 결과를 확인하지 못했습니다: ${tailText(output) || "adb 출력 없음"}`)
+}
+
+/** 무선 연결을 끊는다. */
+export async function disconnectDevice(options: AdbOptions, address: string): Promise<string> {
+  const endpoint = assertEndpoint(address)
+  const output = await runText(["disconnect", endpoint], options, { timeoutMs: 30_000 })
+  if (/failed|cannot|error/i.test(output)) {
+    throw new AdbError(`연결 해제 실패: ${tailText(output) || "adb 출력 없음"}`)
+  }
+  if (cachedSerial === endpoint) forgetSerial()
+  return `연결 해제됨: ${endpoint}`
+}
+
 export async function logcat(
   options: AdbOptions,
   lines = 300,
@@ -278,7 +362,7 @@ export async function logcat(
   explicit?: string,
 ): Promise<string> {
   const count = Number.isInteger(lines) ? Math.min(Math.max(lines, 1), 5000) : 300
-  const serial = await pickSerial(options, explicit)
+  const serial = (await fastSerial(options, explicit)).serial
   const text = await runText(withSerial(["shell", "logcat", "-d", "-t", String(count)], serial), options)
   if (!filter) return text
   return text

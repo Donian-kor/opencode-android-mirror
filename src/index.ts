@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url"
 import { Plugin } from "@opencode/plugin"
 import * as adb from "./adb"
 import { AndroidPanel } from "./rpc"
+import { startAdbStream, type StreamFrame, type StreamHandle } from "./stream"
 
 function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined
@@ -33,7 +34,17 @@ export default Plugin.define({
       serial: asString(ctx.options.serial),
     }
 
-    await ctx.rpc.register(AndroidPanel, {
+    let activeStream: StreamHandle | undefined
+    let emitFrame: ((frame: StreamFrame) => void) | undefined
+    let emitStatus: ((message: string, serial: string) => void) | undefined
+
+    const stopStream = async () => {
+      const current = activeStream
+      activeStream = undefined
+      if (current) await current.stop()
+    }
+
+    const registration = await ctx.rpc.register(AndroidPanel, {
       devices: async () => {
         try {
           return { ok: true, message: "", devices: await adb.listDevices(base) }
@@ -101,6 +112,58 @@ export default Plugin.define({
           return fail(error)
         }
       },
+      pair: async (input) => {
+        const value = input as { address: string; code: string }
+        try {
+          return ok(await adb.pairDevice(base, value.address, value.code))
+        } catch (error) {
+          return fail(error)
+        }
+      },
+      connect: async (input) => {
+        const value = input as { address: string }
+        try {
+          await stopStream()
+          return ok(await adb.connectDevice(base, value.address))
+        } catch (error) {
+          return fail(error)
+        }
+      },
+      disconnect: async (input) => {
+        const value = input as { address: string }
+        try {
+          await stopStream()
+          return ok(await adb.disconnectDevice(base, value.address))
+        } catch (error) {
+          return fail(error)
+        }
+      },
+      streamStart: async (input) => {
+        const value = input as { serial?: string }
+        try {
+          await stopStream()
+          let handle!: StreamHandle
+          handle = await startAdbStream(base, value.serial, {
+            onFrame: (frame) => emitFrame?.(frame),
+            onError: (message) => {
+              if (activeStream === handle) activeStream = undefined
+              emitStatus?.(message, handle.serial)
+            },
+          })
+          activeStream = handle
+          return ok(`스트림 시작: ${handle.serial} ${handle.width}x${handle.height}`)
+        } catch (error) {
+          return fail(error)
+        }
+      },
+      streamStop: async () => {
+        try {
+          await stopStream()
+          return ok()
+        } catch (error) {
+          return fail(error)
+        }
+      },
       logcat: async (input) => {
         const value = input as { lines?: number; filter?: string; serial?: string }
         try {
@@ -111,6 +174,24 @@ export default Plugin.define({
         }
       },
     })
+
+    emitFrame = (frame) => {
+      void registration.events
+        .emit("frame", {
+          dataBase64: frame.data.toString("base64"),
+          configBase64: frame.config ? frame.config.toString("base64") : "",
+          key: frame.key,
+          width: frame.width,
+          height: frame.height,
+          deviceWidth: frame.deviceWidth,
+          deviceHeight: frame.deviceHeight,
+          serial: frame.serial,
+        })
+        .catch(() => {})
+    }
+    emitStatus = (message, serial) => {
+      void registration.events.emit("streamStatus", { message, serial }).catch(() => {})
+    }
 
     await ctx.tool.transform((editor) => {
       editor.namespace({
@@ -128,6 +209,54 @@ export default Plugin.define({
             ? devices.map((device) => `${device.serial}\t${device.state}`).join("\n")
             : "연결된 기기 없음"
           return { content: text }
+        },
+      })
+
+      editor.add({
+        name: "pair",
+        description:
+          "무선 디버깅 페어링: 폰 화면의 페어링 주소(IP:포트)와 6자리 코드로 adb pair를 실행합니다. 페어링 후에는 android_connect로 연결하세요.",
+        input: {
+          type: "object",
+          properties: { address: str, code: str },
+          required: ["address", "code"],
+          additionalProperties: false,
+        },
+        execute: async (input) => {
+          const value = input as { address: string; code: string }
+          return { content: await adb.pairDevice(base, value.address, value.code) }
+        },
+      })
+
+      editor.add({
+        name: "connect",
+        description: "무선 디버깅 연결 주소(IP:포트)로 adb connect를 실행합니다.",
+        input: {
+          type: "object",
+          properties: { address: str },
+          required: ["address"],
+          additionalProperties: false,
+        },
+        execute: async (input) => {
+          const value = input as { address: string }
+          await stopStream()
+          return { content: await adb.connectDevice(base, value.address) }
+        },
+      })
+
+      editor.add({
+        name: "disconnect",
+        description: "무선 디버깅 연결(IP:포트)을 끊습니다 (adb disconnect).",
+        input: {
+          type: "object",
+          properties: { address: str },
+          required: ["address"],
+          additionalProperties: false,
+        },
+        execute: async (input) => {
+          const value = input as { address: string }
+          await stopStream()
+          return { content: await adb.disconnectDevice(base, value.address) }
         },
       })
 

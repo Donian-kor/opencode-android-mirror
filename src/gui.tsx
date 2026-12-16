@@ -1,5 +1,5 @@
 import { Command, MenuItem, Panel, Plugin } from "@opencode/plugin/gui"
-import { Show, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Show, createSignal, onCleanup, onMount } from "solid-js"
 import { AndroidPanel } from "./rpc"
 
 function errorMessage(error: unknown): string {
@@ -23,6 +23,109 @@ interface LogcatResult extends OkResult {
   text: string
 }
 
+interface DeviceEntry {
+  serial: string
+  state: string
+}
+
+interface DevicesResult extends OkResult {
+  devices: DeviceEntry[]
+}
+
+interface StreamFrameEvent {
+  dataBase64: string
+  configBase64: string
+  key: boolean
+  width: number
+  height: number
+  deviceWidth: number
+  deviceHeight: number
+  serial: string
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+/** Annex B 바이트를 길이 접두사(AVCC) 형식으로 바꾼다. */
+function annexBToAvcc(bytes: Uint8Array): Uint8Array {
+  const parts: Uint8Array[] = []
+  let total = 0
+  let start = -1
+  let codeLength = 0
+  const pushNal = (from: number, to: number) => {
+    const length = to - from
+    if (length <= 0) return
+    const header = new Uint8Array(4)
+    new DataView(header.buffer).setUint32(0, length)
+    parts.push(header, bytes.subarray(from, to))
+    total += 4 + length
+  }
+  for (let i = 0; i + 2 < bytes.length; i++) {
+    if (bytes[i] !== 0 || bytes[i + 1] !== 0) continue
+    let len = 0
+    if (bytes[i + 2] === 1) len = 3
+    else if (i + 3 < bytes.length && bytes[i + 2] === 0 && bytes[i + 3] === 1) len = 4
+    if (!len) continue
+    if (start >= 0) pushNal(start, i)
+    start = i + len
+    codeLength = len
+    i += len - 1
+  }
+  if (start >= 0) pushNal(start, bytes.length)
+  void codeLength
+  if (!parts.length) return bytes
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.length
+  }
+  return out
+}
+
+function nalsOf(bytes: Uint8Array): Uint8Array[] {
+  const nals: Uint8Array[] = []
+  let start = -1
+  for (let i = 0; i + 2 < bytes.length; i++) {
+    if (bytes[i] !== 0 || bytes[i + 1] !== 0) continue
+    let len = 0
+    if (bytes[i + 2] === 1) len = 3
+    else if (i + 3 < bytes.length && bytes[i + 2] === 0 && bytes[i + 3] === 1) len = 4
+    if (!len) continue
+    if (start >= 0) nals.push(bytes.subarray(start, i))
+    start = i + len
+    i += len - 1
+  }
+  if (start >= 0) nals.push(bytes.subarray(start))
+  return nals
+}
+
+function buildAvccDescription(sps: Uint8Array, pps: Uint8Array): Uint8Array {
+  const out = new Uint8Array(7 + 2 + sps.length + 1 + 2 + pps.length)
+  let o = 0
+  out[o++] = 1
+  out[o++] = sps[1] ?? 0x64
+  out[o++] = sps[2] ?? 0
+  out[o++] = sps[3] ?? 0x28
+  out[o++] = 0xff
+  out[o++] = 0xe1
+  new DataView(out.buffer, out.byteOffset, out.byteLength).setUint16(o, sps.length)
+  o += 2
+  out.set(sps, o)
+  o += sps.length
+  out[o++] = 1
+  new DataView(out.buffer, out.byteOffset, out.byteLength).setUint16(o, pps.length)
+  o += 2
+  out.set(pps, o)
+  return out
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
 export default Plugin.define({
   i18n: {
     en: {
@@ -38,7 +141,7 @@ export default Plugin.define({
   },
   setup(ctx) {
     const pollMs =
-      typeof ctx.options.pollMs === "number" && ctx.options.pollMs >= 250 ? ctx.options.pollMs : 1000
+      typeof ctx.options.pollMs === "number" && ctx.options.pollMs >= 100 ? ctx.options.pollMs : 250
     const tab = {
       id: "main",
       get title() {
@@ -55,22 +158,63 @@ export default Plugin.define({
       const [pkg, setPkg] = createSignal("com.novelflow.android")
       const [log, setLog] = createSignal("")
       const [busy, setBusy] = createSignal(false)
+      const [devices, setDevices] = createSignal<DeviceEntry[]>([])
+      const [selectedSerial, setSelectedSerial] = createSignal("")
+      const [pairAddr, setPairAddr] = createSignal("")
+      const [pairCode, setPairCode] = createSignal("")
+      const [connectAddr, setConnectAddr] = createSignal("")
+      const [streaming, setStreaming] = createSignal(false)
 
-      let timer: ReturnType<typeof setInterval> | undefined
       let inflight = false
       let disposed = false
+      let canvasEl: HTMLCanvasElement | undefined
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let decoder: any
+      let decoderKey = ""
+      let frameTimestamp = 0
+      let lastFrameAt = 0
+      let streamStartedAt = 0
+      let deviceDims: { w: number; h: number } | null = null
+      const unsubscribes: (() => void)[] = []
 
       const call = () => ctx.client.rpc(AndroidPanel)
+      const serialArg = () => {
+        const value = selectedSerial().trim()
+        return value ? { serial: value } : {}
+      }
       const screenshot = async (force: boolean) =>
-        (await call().screenshot({ force })) as unknown as ScreenshotResult
-      const tap = async (x: number, y: number) => (await call().tap({ x, y })) as unknown as OkResult
-      const key = async (name: string) => (await call().keyevent({ key: name })) as unknown as OkResult
-      const install = async (path: string) => (await call().install({ path })) as unknown as OkResult
-      const launch = async (pkg: string) => (await call().launch({ package: pkg })) as unknown as OkResult
-      const logcat = async () => (await call().logcat({ lines: 300 })) as unknown as LogcatResult
+        (await call().screenshot({ force, ...serialArg() })) as unknown as ScreenshotResult
+      const tap = async (x: number, y: number) =>
+        (await call().tap({ x, y, ...serialArg() })) as unknown as OkResult
+      const key = async (name: string) =>
+        (await call().keyevent({ key: name, ...serialArg() })) as unknown as OkResult
+      const install = async (path: string) =>
+        (await call().install({ path, ...serialArg() })) as unknown as OkResult
+      const launch = async (name: string) =>
+        (await call().launch({ package: name, ...serialArg() })) as unknown as OkResult
+      const logcat = async () => (await call().logcat({ lines: 300, ...serialArg() })) as unknown as LogcatResult
+      const pair = async (address: string, code: string) =>
+        (await call().pair({ address, code })) as unknown as OkResult
+      const connect = async (address: string) => (await call().connect({ address })) as unknown as OkResult
+      const disconnect = async (address: string) =>
+        (await call().disconnect({ address })) as unknown as OkResult
+
+      const refreshDevices = async () => {
+        try {
+          const result = (await call().devices({})) as unknown as DevicesResult
+          if (disposed || !result.ok) return
+          setDevices(result.devices)
+          if (!selectedSerial()) {
+            const ready = result.devices.find((device) => device.state === "device")
+            if (ready) setSelectedSerial(ready.serial)
+          }
+        } catch {
+          // 목록 조회 실패는 폴링/스트림 상태 메시지로 안내됨
+        }
+      }
 
       const refresh = async (force = false) => {
-        if (inflight || disposed) return
+        if (inflight || disposed || streaming()) return
         inflight = true
         try {
           const result = await screenshot(force)
@@ -80,11 +224,15 @@ export default Plugin.define({
             return
           }
           setSerial(result.serial)
-          if (result.width > 0 && result.height > 0) setDims({ w: result.width, h: result.height })
+          if (!selectedSerial()) setSelectedSerial(result.serial)
+          if (result.width > 0 && result.height > 0) {
+            deviceDims = { w: result.width, h: result.height }
+            setDims(deviceDims)
+          }
           if (result.changed && result.pngBase64) {
             setSrc(`data:image/png;base64,${result.pngBase64}`)
           }
-          setStatus("연결됨 — 화면을 클릭하면 탭합니다")
+          setStatus("연결됨 — 사진을 보고 있습니다 (영상 실패 시 자동 전환)")
         } catch (error) {
           if (!disposed) setStatus(errorMessage(error))
         } finally {
@@ -92,15 +240,214 @@ export default Plugin.define({
         }
       }
 
-      onMount(() => {
+      const closeDecoder = () => {
+        try {
+          decoder?.close()
+        } catch {
+          // 이미 닫힌 디코더
+        }
+        decoder = undefined
+        decoderKey = ""
+      }
+
+      const fallbackToPoll = (message?: string) => {
+        if (disposed) return
+        setStreaming(false)
+        closeDecoder()
+        if (message) setStatus(message)
         void refresh(true)
-        timer = setInterval(() => {
-          void refresh(false)
-        }, pollMs)
+      }
+
+      const configureDecoder = (configBytes: Uint8Array, width: number, height: number): boolean => {
+        const VideoDecoderCtor = (
+          globalThis as unknown as {
+            VideoDecoder?: new (callbacks: {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              output: (frame: any) => void
+              error: (error: unknown) => void
+            }) => {
+              configure: (config: Record<string, unknown>) => void
+              decode: (chunk: unknown) => void
+              close: () => void
+              decodeQueueSize: number
+            }
+          }
+        ).VideoDecoder
+        if (!VideoDecoderCtor || !canvasEl) return false
+        const nals = nalsOf(configBytes)
+        const sps = nals.find((nal) => (nal[0] & 0x1f) === 7)
+        const pps = nals.find((nal) => (nal[0] & 0x1f) === 8)
+        if (!sps || !pps) return false
+        const hex = (value: number) => value.toString(16).padStart(2, "0")
+        const codec = `avc1.${hex(sps[1] ?? 0x64)}${hex(sps[2] ?? 0)}${hex(sps[3] ?? 0x28)}`
+        const key = `${codec}:${sps.length}:${pps.length}`
+        if (decoder && decoderKey === key) return true
+        closeDecoder()
+        try {
+          decoder = new VideoDecoderCtor({
+            output: (frame: { close: () => void }) => {
+              try {
+                const canvas = canvasEl
+                if (canvas) {
+                  if (canvas.width !== width || canvas.height !== height) {
+                    canvas.width = width
+                    canvas.height = height
+                  }
+                  canvas.getContext("2d")?.drawImage(frame as unknown as CanvasImageSource, 0, 0, width, height)
+                }
+              } finally {
+                frame.close()
+              }
+            },
+            error: (error) => {
+              fallbackToPoll(`영상 디코딩 오류: ${errorMessage(error)} — 사진 모드로 전환했습니다.`)
+            },
+          })
+          decoder.configure({
+            codec,
+            description: buildAvccDescription(sps, pps),
+            optimizeForLatency: true,
+          })
+          decoderKey = key
+          return true
+        } catch (error) {
+          fallbackToPoll(`영상 디코더 설정 실패: ${errorMessage(error)} — 사진 모드로 전환했습니다.`)
+          return false
+        }
+      }
+
+      const feedFrame = (frame: StreamFrameEvent) => {
+        if (disposed) return
+        lastFrameAt = Date.now()
+        setStreaming(true)
+        setSerial(frame.serial)
+        if (!selectedSerial()) setSelectedSerial(frame.serial)
+        if (frame.deviceWidth > 0 && frame.deviceHeight > 0) {
+          deviceDims = { w: frame.deviceWidth, h: frame.deviceHeight }
+          setDims(deviceDims)
+        }
+        if (frame.configBase64) configureDecoder(base64ToBytes(frame.configBase64), frame.width, frame.height)
+        if (!decoder) return
+        if (decoder.decodeQueueSize > 60) {
+          void restartStream()
+          return
+        }
+        try {
+          const data = annexBToAvcc(base64ToBytes(frame.dataBase64))
+          const EncodedVideoChunkCtor = (
+            globalThis as unknown as { EncodedVideoChunk?: new (init: Record<string, unknown>) => unknown }
+          ).EncodedVideoChunk
+          if (!EncodedVideoChunkCtor) {
+            fallbackToPoll("영상 디코딩 기능을 찾을 수 없습니다 — 사진 모드로 전환했습니다.")
+            return
+          }
+          decoder.decode(
+            new EncodedVideoChunkCtor({
+              type: frame.key ? "key" : "delta",
+              timestamp: frameTimestamp,
+              data,
+            }),
+          )
+          frameTimestamp += 16_667
+        } catch (error) {
+          fallbackToPoll(`영상 디코딩 오류: ${errorMessage(error)} — 사진 모드로 전환했습니다.`)
+        }
+      }
+
+      const startStream = async () => {
+        if (disposed) return
+        const hasDecoder = Boolean((globalThis as unknown as { VideoDecoder?: unknown }).VideoDecoder)
+        const hasChunk = Boolean((globalThis as unknown as { EncodedVideoChunk?: unknown }).EncodedVideoChunk)
+        if (!hasDecoder || !hasChunk) {
+          fallbackToPoll("이 환경은 실시간 영상 디코딩을 지원하지 않습니다 — 사진 모드로 전환했습니다.")
+          return
+        }
+        setStreaming(true)
+        streamStartedAt = Date.now()
+        lastFrameAt = 0
+        frameTimestamp = 0
+        setStatus("실시간 영상 연결 중…")
+        try {
+          const result = (await call().streamStart(serialArg())) as unknown as OkResult
+          if (disposed) return
+          if (!result.ok) {
+            fallbackToPoll(result.message || "영상 스트림을 시작하지 못했습니다 — 사진 모드로 전환했습니다.")
+            return
+          }
+          setStatus("실시간 영상 — 화면을 클릭하면 탭합니다")
+        } catch (error) {
+          if (!disposed) fallbackToPoll(`영상 스트림 오류: ${errorMessage(error)}`)
+        }
+      }
+
+      const restartStream = async () => {
+        closeDecoder()
+        try {
+          await call().streamStop({})
+        } catch {
+          // 재시작 전 정리는 실패해도 새 스트림 시작이 우선
+        }
+        await startStream()
+      }
+
+      const pollLoop = async () => {
+        while (!disposed) {
+          if (!streaming()) {
+            const startedAt = Date.now()
+            await refresh(false)
+            const elapsed = Date.now() - startedAt
+            await sleep(Math.max(0, pollMs - elapsed))
+          } else {
+            const now = Date.now()
+            const noFrameYet = lastFrameAt === 0 && now - streamStartedAt > 8_000
+            const stalled = lastFrameAt > 0 && now - lastFrameAt > 10_000
+            if (noFrameYet || stalled) {
+              fallbackToPoll("영상 응답이 없어 사진 모드로 전환했습니다.")
+            }
+            await sleep(500)
+          }
+        }
+      }
+
+      onMount(() => {
+        try {
+          unsubscribes.push(
+            call().events.on("frame", (event) => {
+              const payload = event as unknown as { data?: StreamFrameEvent }
+              const frame = payload.data ?? (event as unknown as StreamFrameEvent)
+              if (frame && typeof frame.dataBase64 === "string") feedFrame(frame)
+            }),
+          )
+          unsubscribes.push(
+            call().events.on("streamStatus", (event) => {
+              const payload = event as unknown as { data?: { message: string; serial: string } }
+              const data = payload.data ?? (event as unknown as { message: string; serial: string })
+              if (!disposed && data?.message) {
+                fallbackToPoll(`${data.message} — 사진 모드로 전환했습니다.`)
+              }
+            }),
+          )
+        } catch {
+          // 이벤트 구독 불가 시 사진 폴링으로 동작
+          setStreaming(false)
+        }
+        void refreshDevices()
+        void startStream()
+        void pollLoop()
       })
       onCleanup(() => {
         disposed = true
-        if (timer !== undefined) clearInterval(timer)
+        for (const unsubscribe of unsubscribes) {
+          try {
+            unsubscribe()
+          } catch {
+            // 정리 중 예외 무시
+          }
+        }
+        closeDecoder()
+        void call()
+          .streamStop({})
+          .catch(() => {})
       })
 
       const act = async (run: () => Promise<{ ok: boolean; message: string }>, after?: () => Promise<void>) => {
@@ -116,16 +463,22 @@ export default Plugin.define({
         }
       }
 
+      const mapClick = (event: MouseEvent, element: HTMLElement): { x: number; y: number } | undefined => {
+        const size = deviceDims ?? dims()
+        if (!size) return undefined
+        const rect = element.getBoundingClientRect()
+        if (rect.width === 0 || rect.height === 0) return undefined
+        return {
+          x: Math.round(((event.clientX - rect.left) / rect.width) * size.w),
+          y: Math.round(((event.clientY - rect.top) / rect.height) * size.h),
+        }
+      }
+
       const onImageClick = (event: MouseEvent) => {
-        const image = event.currentTarget as HTMLImageElement
-        const size = dims()
-        if (!size) return
-        const rect = image.getBoundingClientRect()
-        if (rect.width === 0 || rect.height === 0) return
-        const x = Math.round(((event.clientX - rect.left) / rect.width) * size.w)
-        const y = Math.round(((event.clientY - rect.top) / rect.height) * size.h)
+        const point = mapClick(event, event.currentTarget as HTMLElement)
+        if (!point) return
         void act(
-          () => tap(x, y),
+          () => tap(point.x, point.y),
           async () => {
             await refresh(true)
           },
@@ -151,6 +504,11 @@ export default Plugin.define({
 
       const size = () => dims()
 
+      const inputStyle = {
+        width: "100%",
+        "box-sizing": "border-box",
+      } as const
+
       return (
         <div
           style={{
@@ -163,31 +521,80 @@ export default Plugin.define({
             "font-size": "13px",
           }}
         >
-          <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
+          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
             <strong>{ctx.t("panel.title")}</strong>
             <span style={{ opacity: "0.7" }}>{status()}</span>
           </div>
           <Show when={serial()}>
-            <div style={{ opacity: "0.7", "font-size": "12px" }}>
+            <div style={{ opacity: "0.7", "font-size": "12px", "word-break": "break-all" }}>
               {serial()}
               {size() ? ` · ${size()!.w}×${size()!.h}` : ""}
+              {streaming() ? " · 실시간 영상" : ""}
             </div>
           </Show>
 
+          <Show when={devices().length > 1}>
+            <label style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+              기기
+              <select
+                value={selectedSerial()}
+                onChange={(event) => {
+                  const value = event.currentTarget.value
+                  setSelectedSerial(value)
+                  setSerial(value)
+                  setSrc("")
+                  closeDecoder()
+                  if (streaming()) void restartStream()
+                  else void refresh(true)
+                }}
+              >
+                <option value="">자동 선택</option>
+                <For each={devices()}>
+                  {(device) => (
+                    <option value={device.serial}>
+                      {device.serial} ({device.state})
+                    </option>
+                  )}
+                </For>
+              </select>
+            </label>
+          </Show>
+
           <Show
-            when={src()}
-            fallback={<div style={{ padding: "28px 8px", "text-align": "center", opacity: "0.7" }}>화면 대기 중…</div>}
+            when={streaming()}
+            fallback={
+              <Show
+                when={src()}
+                fallback={
+                  <div style={{ padding: "28px 8px", "text-align": "center", opacity: "0.7" }}>화면 대기 중…</div>
+                }
+              >
+                <img
+                  src={src()}
+                  alt="Android screen"
+                  onClick={onImageClick}
+                  style={{ width: "100%", "border-radius": "8px", background: "#000", cursor: "pointer" }}
+                />
+              </Show>
+            }
           >
-            <img
-              src={src()}
-              alt="Android screen"
+            <canvas
+              ref={(el) => {
+                canvasEl = el
+              }}
               onClick={onImageClick}
               style={{ width: "100%", "border-radius": "8px", background: "#000", cursor: "pointer" }}
             />
           </Show>
 
           <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
-            <button disabled={busy()} onClick={() => void refresh(true)}>
+            <button
+              disabled={busy()}
+              onClick={() => {
+                if (streaming()) void restartStream()
+                else void refresh(true)
+              }}
+            >
               새로고침
             </button>
             <button disabled={busy()} onClick={() => void act(() => key("back"))}>
@@ -199,6 +606,107 @@ export default Plugin.define({
             <button disabled={busy()} onClick={() => void act(() => key("recents"))}>
               최근 앱
             </button>
+          </div>
+
+          <div style={{ "border-top": "1px solid rgba(127,127,127,0.3)", "padding-top": "8px", display: "flex", "flex-direction": "column", gap: "6px" }}>
+            <strong style={{ "font-size": "12px" }}>무선 디버깅 연결</strong>
+            <span style={{ opacity: "0.7", "font-size": "12px" }}>
+              폰에서 개발자 옵션 &gt; 무선 디버깅을 켜고, 페어링 주소·코드를 입력하세요.
+            </span>
+            <label style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+              페어링 주소
+              <input
+                type="text"
+                style={inputStyle}
+                placeholder="192.168.0.10:37123"
+                value={pairAddr()}
+                onInput={(event) => setPairAddr(event.currentTarget.value)}
+              />
+            </label>
+            <label style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+              페어링 코드
+              <input
+                type="text"
+                style={inputStyle}
+                inputmode="numeric"
+                placeholder="6자리 코드"
+                value={pairCode()}
+                onInput={(event) => setPairCode(event.currentTarget.value)}
+              />
+            </label>
+            <div>
+              <button
+                disabled={busy()}
+                onClick={() => {
+                  const address = pairAddr().trim()
+                  const code = pairCode().trim()
+                  if (!address || !code) {
+                    setStatus("페어링 주소와 코드를 입력하세요.")
+                    return
+                  }
+                  void act(
+                    () => pair(address, code),
+                    async () => {
+                      setStatus("페어링 완료 — 이제 연결 주소를 입력해 연결하세요.")
+                    },
+                  )
+                }}
+              >
+                페어링
+              </button>
+            </div>
+            <label style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+              연결 주소
+              <input
+                type="text"
+                style={inputStyle}
+                placeholder="192.168.0.10:41234"
+                value={connectAddr()}
+                onInput={(event) => setConnectAddr(event.currentTarget.value)}
+              />
+            </label>
+            <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+              <button
+                disabled={busy()}
+                onClick={() => {
+                  const address = connectAddr().trim()
+                  if (!address) {
+                    setStatus("연결 주소를 입력하세요.")
+                    return
+                  }
+                  void act(
+                    () => connect(address),
+                    async () => {
+                      setSelectedSerial(address)
+                      setSerial(address)
+                      await refreshDevices()
+                      await restartStream()
+                    },
+                  )
+                }}
+              >
+                연결
+              </button>
+              <button
+                disabled={busy()}
+                onClick={() => {
+                  const address = connectAddr().trim() || selectedSerial().trim()
+                  if (!address) {
+                    setStatus("연결 해제할 주소를 입력하세요.")
+                    return
+                  }
+                  void act(
+                    () => disconnect(address),
+                    async () => {
+                      if (selectedSerial() === address) setSelectedSerial("")
+                      await refreshDevices()
+                    },
+                  )
+                }}
+              >
+                연결 해제
+              </button>
+            </div>
           </div>
 
           <label style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>

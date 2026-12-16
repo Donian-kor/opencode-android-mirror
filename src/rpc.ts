@@ -130,6 +130,45 @@ export const AndroidPanel = Rpc.define({
       },
       output: okOut,
     },
+    pair: {
+      input: {
+        type: "object",
+        properties: { address: { type: "string" }, code: { type: "string" } },
+        required: ["address", "code"],
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    connect: {
+      input: {
+        type: "object",
+        properties: { address: { type: "string" } },
+        required: ["address"],
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    disconnect: {
+      input: {
+        type: "object",
+        properties: { address: { type: "string" } },
+        required: ["address"],
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    streamStart: {
+      input: {
+        type: "object",
+        properties: { serial: { type: "string" } },
+        additionalProperties: false,
+      },
+      output: okOut,
+    },
+    streamStop: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: okOut,
+    },
     logcat: {
       input: {
         type: "object",
@@ -152,5 +191,34 @@ export const AndroidPanel = Rpc.define({
       },
     },
   },
-  events: {},
+  events: {
+    frame: {
+      schema: {
+        type: "object",
+        properties: {
+          dataBase64: { type: "string" },
+          configBase64: { type: "string" },
+          key: { type: "boolean" },
+          width: { type: "integer" },
+          height: { type: "integer" },
+          deviceWidth: { type: "integer" },
+          deviceHeight: { type: "integer" },
+          serial: { type: "string" },
+        },
+        required: ["dataBase64", "configBase64", "key", "width", "height", "deviceWidth", "deviceHeight", "serial"],
+        additionalProperties: false,
+      },
+    },
+    streamStatus: {
+      schema: {
+        type: "object",
+        properties: {
+          message: { type: "string" },
+          serial: { type: "string" },
+        },
+        required: ["message", "serial"],
+        additionalProperties: false,
+      },
+    },
+  },
 })
